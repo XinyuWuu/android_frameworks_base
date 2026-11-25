@@ -21,6 +21,7 @@ import android.annotation.NonNull;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.ImageFormat;
+import android.graphics.Rect;
 import android.hardware.camera2.impl.CameraMetadataNative;
 import android.location.Location;
 import android.media.ExifInterface;
@@ -35,6 +36,7 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Locale;
 import java.util.TimeZone;
@@ -128,8 +130,65 @@ public final class DngCreator implements AutoCloseable {
         // Format for metadata
         String formattedCaptureTime = dateTimeStampFormat.format(captureTime);
 
-        nativeInit(characteristics.getNativeCopy(), metadata.getNativeCopy(),
-                formattedCaptureTime);
+        CameraMetadataNative nativeCharacteristics = characteristics.getNativeCopy();
+        addQuadCfaMaximumResolution(nativeCharacteristics);
+        nativeInit(nativeCharacteristics, metadata.getNativeCopy(), formattedCaptureTime);
+    }
+
+    /**
+     * Qualcomm quad-CFA sensors can deliver full-resolution RAW_SENSOR images (size given by the
+     * vendor tag org.codeaurora.qcamera3.quadra_cfa.qcfa_dimension) without advertising
+     * ULTRA_HIGH_RESOLUTION_SENSOR. Describe that mode with the maximum resolution keys, scaled from
+     * the default mode, so that such an image is written with the matching array sizes instead of
+     * being rejected. Images in the default (binned) mode are not affected.
+     */
+    private static void addQuadCfaMaximumResolution(CameraMetadataNative characteristics) {
+        int[] caps = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+        if (caps == null || characteristics.get(
+                CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION) != null) {
+            return;
+        }
+        for (int cap : caps) {
+            if (cap == CameraCharacteristics
+                    .REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR) {
+                return;
+            }
+        }
+        int[] qcfa;
+        try {
+            qcfa = characteristics.get(new CameraCharacteristics.Key<int[]>(
+                    "org.codeaurora.qcamera3.quadra_cfa.qcfa_dimension", int[].class));
+        } catch (IllegalArgumentException e) {
+            return; // vendor tag not defined on this device
+        }
+        Size pixelArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
+        Rect preCorrection = characteristics.get(
+                CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE);
+        Rect active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if (qcfa == null || qcfa.length != 2 || pixelArray == null || preCorrection == null
+                || active == null || pixelArray.getWidth() <= 0 || pixelArray.getHeight() <= 0) {
+            return;
+        }
+        int scale = qcfa[0] / pixelArray.getWidth();
+        if (scale < 2 || qcfa[0] != pixelArray.getWidth() * scale
+                || qcfa[1] != pixelArray.getHeight() * scale) {
+            return;
+        }
+        characteristics.set(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION,
+                new Size(qcfa[0], qcfa[1]));
+        characteristics.set(
+                CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION,
+                scaleRect(preCorrection, scale));
+        characteristics.set(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION,
+                scaleRect(active, scale));
+        int[] newCaps = Arrays.copyOf(caps, caps.length + 1);
+        newCaps[caps.length] =
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR;
+        characteristics.set(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES, newCaps);
+    }
+
+    private static Rect scaleRect(Rect r, int scale) {
+        return new Rect(r.left * scale, r.top * scale, r.right * scale, r.bottom * scale);
     }
 
     /**
